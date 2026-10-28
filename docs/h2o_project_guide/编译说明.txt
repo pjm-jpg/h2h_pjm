@@ -1,0 +1,9 @@
+Overleaf 使用方法
+
+1. 将本压缩包作为新项目上传。
+2. 在菜单/设置中选择主文档 main.tex，编译器 XeLaTeX。
+3. 点击重新编译旁的下拉菜单，选择从头重新编译，清除之前 pdfLaTeX 生成的辅助文件。
+
+本包含 latexmkrc，配置默认使用 XeLaTeX。若界面仍显示 pdfLaTeX，请手动切换。
+已将 listings 中的中文文件名改为 ASCII，避免字符宽度与字符码错误。
+本地环境没有 XeLaTeX，尚未进行实际 PDF 编译验证。

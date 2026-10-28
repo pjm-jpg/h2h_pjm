@@ -52,7 +52,7 @@ asset_descriptors = [
 ]
 sk_tree = SkeletonTree.from_mjcf(h1_xml)
 
-motion_file = "data/h1/test.pkl"
+motion_file = "resources/motions/h1/amass_phc_filtered.pkl"
 if os.path.exists(motion_file):
     print(f"loading {motion_file}")
 else:
@@ -171,7 +171,7 @@ gym.prepare_sim(sim)
 
 
 
-device = (torch.device("cuda", index=0) if torch.cuda.is_available() else torch.device("cpu"))
+device = torch.device("cpu")
 
 motion_lib = MotionLibH1(motion_file=motion_file, device=device, masterfoot_conifg=None, fix_height=False, multi_thread=False, mjcf_file=h1_xml)
 num_motions = 1
@@ -201,7 +201,7 @@ motion_acc = set()
 
 
 
-env_ids = torch.arange(num_envs).int().to(args.sim_device)
+env_ids = torch.arange(num_envs).int()
 
 
 ## Create sphere actors
@@ -227,7 +227,7 @@ while not gym.query_viewer_has_closed(viewer):
     # motion_time = 0
     # import pdb; pdb.set_trace()
     # print(motion_id, motion_time)
-    motion_res = motion_lib.get_motion_state(torch.tensor([motion_id]).to(args.compute_device_id), torch.tensor([motion_time]).to(args.compute_device_id))
+    motion_res = motion_lib.get_motion_state(torch.tensor([motion_id]), torch.tensor([motion_time]))
 
     root_pos, root_rot, dof_pos, root_vel, root_ang_vel, dof_vel, smpl_params, limb_weights, pose_aa, rb_pos, rb_rot, body_vel, body_ang_vel = \
                 motion_res["root_pos"], motion_res["root_rot"], motion_res["dof_pos"], motion_res["root_vel"], motion_res["root_ang_vel"], motion_res["dof_vel"], \

@@ -111,34 +111,47 @@ class PPO:
 
     def act(self, obs, critic_obs):
         if self.actor_critic.is_recurrent:
+            # 必须保存执行 action 前的 hidden state，之后按完整序列训练 RNN。
             self.transition.hidden_states = self.actor_critic.get_hidden_states()
-        # Compute the actions and values
+        # 同时计算策略动作、状态价值、动作对数概率以及动作分布参数。
+        # actor_critic.act() 在训练期通常从策略分布采样；环境中的 action clip、
+        # delay 和 filter 发生在此后。因此此处 log_prob 对应的是策略采样 action，
+        # 不是环境实际执行的 delayed/filtered action。
         self.transition.actions = self.actor_critic.act(obs).detach()
         self.transition.values = self.actor_critic.evaluate(critic_obs).detach()
+        #计算动作的对数概率和动作分布参数（均值和标准差），用于后续的策略优化。
         self.transition.actions_log_prob = self.actor_critic.get_actions_log_prob(self.transition.actions).detach()
         self.transition.action_mean = self.actor_critic.action_mean.detach()
         self.transition.action_sigma = self.actor_critic.action_std.detach()
-        # need to record obs and critic_obs before env.step()
+        # 必须在 env.step() 前记录 obs_t；env.step() 返回的已经是 obs_{t+1}。
+        # critic_observations 可能是仅训练期可见的 privileged state。
         self.transition.observations = obs
         self.transition.critic_observations = critic_obs
         return self.transition.actions
     
     def process_env_step(self, rewards, dones, infos):
+        # rewards/dones 描述刚完成的旧 episode transition；对于自动 reset 的环境，
+        # runner 当前持有的下一 observation 可能已经属于新 episode。
         self.transition.rewards = rewards.clone()
         self.transition.dones = dones
-        # Bootstrapping on time outs
+        # 对 timeout 截断进行价值自举；真正的失败终止不进行该补偿。
         if 'time_outs' in infos:
+            # 时间上限造成的是人为截断，不等价于机器人失败：把 gamma*V(s_t)
+            # 补入 reward，使 return 保留终止边界后的价值；真正 failure 不做该补偿。
             self.transition.rewards += self.gamma * torch.squeeze(self.transition.values * infos['time_outs'].unsqueeze(1).to(self.device), 1)
             
         if "kin_dict" in infos:
             self.transition.kin_dict = torch.cat([v.reshape(v.shape[0], -1) for k, v in infos['kin_dict'].items()], dim = -1)
 
-        # Record the transition
+        # 将完整 transition 写入 rollout storage。
         self.storage.add_transitions(self.transition)
         self.transition.clear()
+        # 对 done 环境清除 actor/critic 的 RNN hidden state，避免跨 episode 污染。
         self.actor_critic.reset(dones)
     
     def compute_returns(self, last_critic_obs):
+        # rollout 末端没有存储下一步 value，因此先对最后的 critic observation 估值，
+        # 再由 RolloutStorage 使用 GAE 从后向前计算 advantages 和 returns。
         last_values= self.actor_critic.evaluate(last_critic_obs).detach()
         self.storage.compute_returns(last_values, self.gamma, self.lam)
 

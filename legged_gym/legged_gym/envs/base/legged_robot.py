@@ -155,12 +155,20 @@ class LeggedRobot(BaseTask):
         """
 
         if self.cfg.train.distill and not self.cfg.env.test:
-        # if self.cfg.train.distill :
-            if  "expert_policy" in self.__dict__:
+            # “当前 Student rollout 到这个状态后，临时使用 Teacher 的完整观测重新看一遍同一个状态，
+            # 让 Teacher 给出标准 action，并保存成 gt_action，供后面训练 Student。”
+        
+        
+            #如果是蒸馏训练，并且不是test模式，那么就需要计算gt_action，保存到kin_dict中
+            if  "expert_policy" in self.__dict__:#如果已经加载了expert_policy（教师），那么就可以计算gt_action
+                #保存student的配置，切换到teacher的配置，计算gt_action，然后再切换回student的配置
+                
+                #先保存student的配置
                 temp_obs_v, temp_future_tracks, temp_num_traj_samples, teleop_selected_keypoints_names, temp_num_privileged_obs, temp_num_observations, temp_add_noise, temp_track_bodies_extend_id\
                     = self.cfg.motion.teleop_obs_version, self.cfg.motion.future_tracks, self.cfg.motion.num_traj_samples, self.cfg.motion.teleop_selected_keypoints_names \
                     , self.cfg.env.num_privileged_obs, self.cfg.env.num_observations, self.add_noise, self._track_bodies_extend_id
                 
+                #临时把环境切换到teacher的配置，计算当前时间步的gt_action
                 self.cfg.motion.teleop_obs_version = self.cfg.train.distill_model_config.obs_v
                 self.cfg.motion.future_tracks = self.cfg.train.distill_model_config.future_tracks
                 self.cfg.motion.num_traj_samples = self.cfg.train.distill_model_config.num_traj_samples
@@ -168,32 +176,38 @@ class LeggedRobot(BaseTask):
                 self.cfg.env.num_privileged_obs = self.cfg.train.distill_model_config.num_privileged_obs
                 self.cfg.env.num_observations = self.cfg.train.distill_model_config.num_observations
 
-                
+                #并且把track_bodies_extend_id也切换到teacher的配置
                 _track_bodies_extend_id_new = [self._body_list.index(body_name) for body_name in self.cfg.motion.teleop_selected_keypoints_names] + [len(self._body_list), len(self._body_list) + 1]
                 _track_bodies_extend_id_new += [len(self._body_list) + 2]
                 self._track_bodies_extend_id = _track_bodies_extend_id_new
                 self.add_noise = False
 
+                #计算出teacher的gt_action
                 full_obs, full_privilaged_obs = self.compute_self_and_task_obs()
                 gt_actions = self.expert_policy(full_obs)
+                #恢复student的配置
                 self.cfg.motion.teleop_obs_version, self.cfg.motion.future_tracks, self.cfg.motion.num_traj_samples , self.cfg.motion.teleop_selected_keypoints_names, self.cfg.env.num_privileged_obs, self.cfg.env.num_observations, self.add_noise,  self._track_bodies_extend_id\
                     = temp_obs_v, temp_future_tracks, temp_num_traj_samples, teleop_selected_keypoints_names, temp_num_privileged_obs, temp_num_observations, temp_add_noise, temp_track_bodies_extend_id 
+                #最后把teacher的gt_action保存到kin_dict中，用于监督并且在distill_loss中计算loss
+                self.kin_dict['gt_action'] = gt_actions.clone()   
 
-                self.kin_dict['gt_action'] = gt_actions.clone()
 
-
-
+        #clip policy actions to avoid exploding torques
         clip_actions = self.cfg.normalization.clip_actions
         
         self.actions = torch.clip(actions, -clip_actions, clip_actions).to(self.device)
         actions = self.actions.clone()
         # actions_copy = actions.clone()
 
+        #action delay
         if self.cfg.domain_rand.randomize_ctrl_delay:
             self.action_queue[:, 1:] = self.action_queue[:, :-1].clone()
             self.action_queue[:, 0] = actions.clone()
+            #对于不同的并行环境，使用不同的action_delay来选择action_queue中的动作
             actions = self.action_queue[torch.arange(self.num_envs), self.action_delay].clone()
             # import pdb; pdb.set_trace()
+            
+        #action filter
         if self.cfg.control.action_filt:
             actions = self.action_filter.filter(actions.reshape(self.num_envs * self.num_actions)).reshape(self.num_envs, self.num_actions)
         else:
@@ -203,55 +217,64 @@ class LeggedRobot(BaseTask):
         self.render()
         # self.actions = actions.clone()
         for _ in range(self.cfg.control.decimation):
-            self.torques = self._compute_torques(actions).view(self.torques.shape)
+            self.torques = self._compute_torques(actions).view(self.torques.shape)#通过action进行缩放，然后计算torques
+            #把算好的torques传给isaacgym进行仿真
             self.gym.set_dof_actuation_force_tensor(self.sim, gymtorch.unwrap_tensor(self.torques))
+            #推进一个仿真步长
             self.gym.simulate(self.sim)
+            #测试时让仿真时间和真实时间同步，避免仿真过快
             if self.cfg.env.test:
                 elapsed_time = self.gym.get_elapsed_time(self.sim)
                 sim_time = self.gym.get_sim_time(self.sim)
                 if sim_time-elapsed_time>0:
                     time.sleep(sim_time-elapsed_time)
-            
+            #同步物理计算结果
             if self.device == 'cpu':
                 self.gym.fetch_results(self.sim, True)
+            #把isaacgym的仿真结果同步到pytorch tensor中
             self.gym.refresh_dof_state_tensor(self.sim)
-
+        
+        #进行后处理，计算奖励，更新状态，检查是否需要重置环境等
         self.post_physics_step()
 
         # return clipped obs, clipped states (None), rewards, dones and infos
         clip_obs = self.cfg.normalization.clip_observations
         self.obs_buf = torch.clip(self.obs_buf, -clip_obs, clip_obs)
+        
         if self.privileged_obs_buf is not None:
             self.privileged_obs_buf = torch.clip(self.privileged_obs_buf, -clip_obs, clip_obs)
             
         if self.cfg.train.distill: # this needs to happen BEFORE the next time-step observation is computed, to collect the "current time-step target"
-            self.extras['kin_dict'] = self.kin_dict
+            self.extras['kin_dict'] = self.kin_dict#一个字典套字典的行为，注意这个是t时刻，还没有推进物理步的环境状态
         
 
         
 
         # ===== UPDATE self.trajectories =====
+        #把当前的dof，dof_vel，base_ang_vel，projected_gravity和actions拼接起来，作为当前的obs_a
         dof = self.dof_pos[:]
         dof_vel = self.dof_vel[:]
         base_ang_vel = self.base_ang_vel
         base_gravity = self.projected_gravity
         current_obs_a = torch.cat((dof, dof_vel, base_ang_vel, base_gravity, actions), dim=1)
+        
         self.trajectories[:, 1 * 63 :] = self.trajectories[:, :-1 * 63].clone()
         self.trajectories[:, 0 * 63 : 1 * 63] = current_obs_a.clone()
 
+        #增加lin_vel到obs_a中，作为新的obs_a_with_linvel。和预测的velocity进行对比，训练velocity_estimator
         lin_vel = self.base_lin_vel
         current_obs_a_with_linvel = torch.cat((dof, dof_vel, lin_vel, base_ang_vel, base_gravity, actions), dim=1)
         self.trajectories_with_linvel[:, 1 * 66 :] = self.trajectories_with_linvel[:, :-1 * 66].clone()
         self.trajectories_with_linvel[:, 0 * 66 : 1 * 66] = current_obs_a_with_linvel.clone()
-        if self.cfg.train_velocity_estimation:
+        if self.cfg.train_velocity_estimation:#如果配置文件中设置了train_velocity_estimation为True，那么就进行velocity_estimator的训练
 
             velocity = self.base_lin_vel
 
-
+            #当episode_length_buf大于25时，才进行训练velocity_estimator
             self.ready_for_train_indices = self.episode_length_buf > 25
 
             # MLP
-            train_input = self.trajectories[self.ready_for_train_indices]
+            train_input = self.trajectories[self.ready_for_train_indices]#布尔索引，选择出episode_length_buf大于25的环境的trajectories
 
             # GRU
             # Reshape A into the desired shape (num_envs, 25, 63)
@@ -263,11 +286,11 @@ class LeggedRobot(BaseTask):
 
             # Assign the values of the transposed array back to B
             # train_input = current_obs_a.unsqueeze(0).clone() # [batch_size, 63]
-            train_input = torch.flip(B_reshaped,dims=[1])
+            train_input = torch.flip(B_reshaped,dims=[1])  #只取满足条件的环境的trajectories，并且把时间维度翻转，最新的状态在最后一维
             
 
             
-
+            #至少有一个环境满足条件，才进行训练
             if train_input.shape[0] > 0:
                 # import ipdb; ipdb.set_trace()
                 # train_input = current_obs_a[self.ready_for_train_indices].to(self.device)
@@ -276,16 +299,20 @@ class LeggedRobot(BaseTask):
                 model_output = self.velocity_estimator(train_input)
 
                 loss = F.mse_loss(model_output, train_target)
+                #清空梯度，反向传播，更新参数
                 self.velocity_optimizer.zero_grad()
                 loss.backward()
                 self.velocity_optimizer.step()
                 print("Velocity Estimation Loss: ", loss.item())
+                
             # save model
-            if self.common_step_counter % 5000 == 0:
+            if self.common_step_counter % 5000 == 0:#每隔5000步保存一次速度模型
                 model_dir = "logs/velocity_25_lr0.00001_gru_1"
                 if not os.path.exists(os.path.join(LEGGED_GYM_ROOT_DIR, model_dir)):
                     os.makedirs(os.path.join(LEGGED_GYM_ROOT_DIR, model_dir))
+                #生成具体文件名
                 load_path = os.path.join(LEGGED_GYM_ROOT_DIR, model_dir, "velocity_estimator_" + str(self.common_step_counter) + ".pt")
+                #真正进行保存神经网络当前参数的操作                
                 torch.save(self.velocity_estimator.state_dict(), load_path)
 
         return self.obs_buf, self.privileged_obs_buf, self.rew_buf, self.reset_buf, self.extras
@@ -383,47 +410,55 @@ class LeggedRobot(BaseTask):
         
             
     def check_termination(self):
-        """ Check if environments need to be reset
-        """
+        """检查各并行环境是否需要结束当前 episode 并重置。"""
+
+        # reset_buf 表示本控制步结束后是否需要 reset。
+        # 先检查禁止接触的刚体：只要其中任意刚体的接触力范数大于 1，
+        # 对应环境就被标记为终止。后续条件再通过 |= 合并进 reset_buf。
         self.reset_buf = torch.any(torch.norm(self.contact_forces[:, self.termination_contact_indices, :], dim=-1) > 1., dim=1)
 
         
-        # Termination for knee distance too close
+        # 膝盖距离过近时终止，避免双腿严重交叉或发生不合理碰撞。
         if self.cfg.asset.terminate_by_knee_distance and self.knee_distance.shape:
             # print("terminate_by knee_distance")
             self.reset_buf |= torch.any(self.knee_distance < self.cfg.asset.termination_scales.min_knee_distance, dim=1)
             #print("Terminated by knee distance: ", torch.sum(self.reset_buf).item())
                     
-        # Termination for velocities
+        # base 局部线速度的模长超过阈值时终止。
         if self.cfg.asset.terminate_by_lin_vel:
             # print("terminate_by lin_vel")
             self.reset_buf |= torch.any(torch.norm(self.base_lin_vel, dim=-1, keepdim=True) > self.cfg.asset.termination_scales.base_vel, dim=1)
             #print("Terminated by lin vel: ", torch.sum(self.reset_buf).item())
         # print(self.reset_buf)
 
-        # Termination for angular velocities
+        # base 局部角速度的模长超过阈值时终止。，说明机器人旋转的太厉害
         if self.cfg.asset.terminate_by_ang_vel:
             self.reset_buf |= torch.any(torch.norm(self.base_ang_vel, dim=-1, keepdim=True) > self.cfg.asset.termination_scales.base_ang_vel, dim=1)
 
-        # Termination for gravity in x-direction
+        # projected_gravity 是重力方向在机身局部坐标系下的表示。
+        # x/y 分量过大说明机身倾斜严重，可视为已经或即将跌倒。
         if self.cfg.asset.terminate_by_gravity:
             # print("terminate_by gravity")
             self.reset_buf |= torch.any(torch.abs(self.projected_gravity[:, 0:1]) > self.cfg.asset.termination_scales.gravity_x, dim=1)
             
-            # Termination for gravity in y-direction
+            # 检查局部重力方向的 y 分量。
             self.reset_buf |= torch.any(torch.abs(self.projected_gravity[:, 1:2]) > self.cfg.asset.termination_scales.gravity_y, dim=1)
 
         
-        # Termination for low height
+        # root 的世界坐标 z 高度低于阈值时终止，通常表示机器人已经倒地。
         if self.cfg.asset.terminate_by_low_height:
             # print("terminate_by low_height")
             self.reset_buf |= torch.any(self.root_states[:, 2:3] < self.cfg.asset.termination_scales.base_height, dim=1)
 
         if self.cfg.motion.teleop:
             if self.cfg.asset.terminate_by_ref_motion_distance:
+                # 模仿任务中，机器人与当前参考动作偏差过大也会终止。
                 termination_distance = self.cfg.asset.termination_scales.max_ref_motion_distance
 
                 offset = self.env_origins + self.env_origins_init_3Doffset
+                # post_physics_step 已先令 episode_length_buf += 1，因此这里查询的是
+                # 刚完成物理推进后的“当前参考帧”。observation 使用的
+                # (episode_length_buf + 1) * dt 则是下一参考帧。
                 time = (self.episode_length_buf) * self.dt + self.motion_start_times 
 
                 motion_res = self._get_state_from_motionlib_cache_trimesh(self.motion_ids, time, offset= offset)
@@ -436,23 +471,31 @@ class LeggedRobot(BaseTask):
                              
 
                 if self.cfg.env.test or self.cfg.env.im_eval:
+                    # 测试/评估：计算所有刚体距离的平均值，再与阈值比较。
                     reset_buf_teleop = torch.any(torch.norm(self._rigid_body_pos - ref_body_pos, dim=-1).mean(dim=-1, keepdim=True) > termination_distance, dim=-1)
 
                 else:
+                    # 训练：任意一个刚体的距离超过阈值就终止，条件更严格。
                     reset_buf_teleop = torch.any(torch.norm(self._rigid_body_pos - ref_body_pos, dim=-1) > termination_distance, dim=-1)
                     # self.reset_buf |= torch.any(torch.norm(self._rigid_body_pos - ref_body_pos, dim=-1) > termination_distance, dim=-1)  # using average, same as UHC"s termination condition
                 if self.cfg.motion.teleop: 
+                    # recovery 窗口内暂时屏蔽参考偏差终止，让机器人有机会从扰动中恢复。
                     is_recovery = self._recovery_counter > 0 # give pushed robot time to recover
                     reset_buf_teleop[is_recovery] = 0
                 self.reset_buf |= reset_buf_teleop
                 
             if self.cfg.asset.terminate_by_1time_motion:
                 time = (self.episode_length_buf) * self.dt + self.motion_start_times 
+                # reference motion 正常播放结束属于 timeout，不属于机器人控制失败。
+                # time_out_buf 会传给 PPO，用于进行 value bootstrap。
                 self.time_out_by_1time_motion = time > self.motion_len # no terminal reward for time-outs
                 self.time_out_buf = self.time_out_by_1time_motion
         else:
+            # 非 teleop 任务按最大 episode 长度产生 timeout。
             self.time_out_buf = self.episode_length_buf > self.max_episode_length # no terminal reward for time-outs
         
+        # 无论是真实失败还是 timeout，环境都需要 reset；两者通过 time_out_buf
+        # 继续保持区分，以便奖励和 PPO 正确处理时间截断。
         self.reset_buf |= self.time_out_buf
         # if self.cfg.motion.teleop: 
         #     is_recovery = self._recovery_counter > 0 # give pushed robot time to recover
@@ -472,7 +515,7 @@ class LeggedRobot(BaseTask):
         # if self.cfg.env.test and len(env_ids) > 0 and not self.cfg.env.im_eval:
             # print("Terminated", self.episode_length_buf[env_ids].numpy())
         
-        # reset buffers
+        # reset buffers，把上一轮的动作、速度、时间等信息清零，准备下一轮的仿真
         self.last_actions[env_ids] = 0.
         self.actions[env_ids] = 0.
         self.last_dof_vel[env_ids] = 0.
@@ -500,7 +543,8 @@ class LeggedRobot(BaseTask):
             self._update_born_offset_curriculum()
         if self.cfg.domain_rand.born_heading_curriculum:
             self._update_born_heading_curriculum()
-        # reset motion selection
+            
+        # reset motion selection，先确定当前的motion_id和motion_start_time，然后再重置dofs和root_states
         if self.cfg.motion.teleop:
             if self.cfg.motion.curriculum:
                 self._update_teleop_curriculum(env_ids)
@@ -513,9 +557,10 @@ class LeggedRobot(BaseTask):
         
         
 
-        
+        #先做机器人状态重置，再做domain randomization，避免domain randomization影响到机器人状态的重置
         self._episodic_domain_randomization(env_ids)
-        #TODO: reset action filter for the env ids  ( n * 19 joint)
+        #action filter reset要在domain randomization之后，
+        # 因为domain randomization可能会改变机器人状态，从而影响action filter的历史记录
         if self.cfg.control.action_filt:
 
             filter_action_ids_torch = torch.concat([torch.arange(self.num_actions,dtype=torch.int32, device=self.device) + env_id * self.num_actions for env_id in env_ids])
@@ -547,7 +592,7 @@ class LeggedRobot(BaseTask):
         # send timeout info to the algorithm
         if self.cfg.env.send_timeouts:
             self.extras["time_outs"] = self.time_out_buf
-            
+        #先重置机器人状态，再做domain randomization，避免domain randomization影响到机器人状态的重置
         if self.cfg.domain_rand.randomize_ctrl_delay:
             self.action_queue[env_ids] *= 0.
             self.action_queue[env_ids] = 0.
@@ -555,7 +600,7 @@ class LeggedRobot(BaseTask):
                                               self.cfg.domain_rand.ctrl_delay_step_range[1]+1, (len(env_ids),), device=self.device, requires_grad=False)
         self._refresh_sim_tensors()
 
-
+        #history trajectories reset
         self.trajectories[env_ids] *= 0
         self.trajectories_with_linvel[env_ids] *= 0
         
@@ -564,22 +609,27 @@ class LeggedRobot(BaseTask):
             Calls each reward function which had a non-zero scale (processed in self._prepare_reward_function())
             adds each terms to the episode sums and to the total reward
         """
-        self.rew_buf[:] = 0.
+        self.rew_buf[:] = 0.#总奖励初始化为0
+        #循环遍历所有奖励函数，计算每个奖励函数的值，并根据配置文件中的缩放因子进行加权，最后累加到总奖励中
         for i in range(len(self.reward_functions)):
             name = self.reward_names[i]
             rew = self.reward_functions[i]() * self.reward_scales[name]
+            #如果奖励函数的名称在cfg.rewards.penalty_reward_names中，那么就对该奖励进行惩罚缩放
             if name in self.cfg.rewards.penalty_reward_names:
 
                 rew *= self.cfg.rewards.penalty_scale
 
+            #离ref motion过远时，忽略dof reward，避免机器人在远离参考动作时仍然获得奖励，从而导致训练不稳定
             if self.cfg.asset.zero_out_far and "teleop" in name:
                 if name != "teleop_body_position_extend" or name!= "teleop_body_position_extend_upper_0dot5sigma" or name!="teleop_body_position_extend_upper" or name!="teleop_body_position_vr_3keypoints":
+                    #太近的时候将一些精细的奖励函数忽略掉，避免机器人在远离参考动作时仍然获得奖励，从而导致训练不稳定
                     rew_ignore = ~self.prioritize_closing # prioritize_closing = 1 if distance > close_distance, then ignore dof reward
                     rew *= rew_ignore
 
             
             self.rew_buf += rew
             self.episode_sums[name] += rew
+        #如果配置文件中设置了only_positive_rewards，那么就将总奖励裁剪为非负值，避免负奖励影响训练
         if self.cfg.rewards.only_positive_rewards:
             self.rew_buf[:] = torch.clip(self.rew_buf[:], min=0.)
         
@@ -1010,6 +1060,7 @@ class LeggedRobot(BaseTask):
                                             self.actions], dim = -1) # 19dim
             
             elif self.cfg.motion.teleop_obs_version == 'v-teleop-extend-max':
+                #读取simulation中的数据
                 body_pos = self._rigid_body_pos
                 body_rot = self._rigid_body_rot
                 body_vel = self._rigid_body_vel
@@ -1017,15 +1068,18 @@ class LeggedRobot(BaseTask):
                 dof_pos = self.dof_pos
                 dof_vel = self.dof_vel
                 
+                #单纯追踪手腕位置可能无法充分约束手的朝向，所以在teleop_obs中增加了手肘和肩膀的位置信息，来更好地约束手的朝向
                 extend_curr_pos = torch_utils.my_quat_rotate(body_rot[:, self.extend_body_parent_ids].reshape(-1, 4), self.extend_body_pos[:, ].reshape(-1, 3)).view(self.num_envs, -1, 3) + body_pos[:, self.extend_body_parent_ids]
+                #合并真实的rigid body pos和extend的pos，形成一个新的body_pos_extend
                 body_pos_extend = torch.cat([body_pos, extend_curr_pos], dim=1)
+                #选择需要追踪的rigid body的索引，形成一个新的body_pos_subset
                 body_pos_subset = body_pos_extend[:, self._track_bodies_extend_id, :]
                 
-                
+                #参考动作中，选择需要追踪的rigid body的索引，形成一个新的ref_rb_pos_subset和ref_body_vel_subset
                 ref_rb_pos_subset = ref_body_pos_extend[:, self._track_bodies_extend_id]
                 ref_body_vel_subset = ref_body_vel_extend[:, self._track_bodies_extend_id]
                 
-                # robot
+                # 构造机器人的观测信息，包括关节位置、关节速度、基座线速度、基座角速度和重力方向
                 dof_pos = self.dof_pos
                 dof_vel = self.dof_vel
                 base_vel = self.base_lin_vel
@@ -1039,16 +1093,24 @@ class LeggedRobot(BaseTask):
                 root_ang_vel = body_ang_vel[:, 0, :]
                 ref_root_ang_vel = ref_body_ang_vel[:, 0, :]
                 
+                #开启“离参考太远时特殊处理”的功能，主要是为了在机器人与参考动作之间的距离过大时，
+                # 优先考虑将机器人移动到参考动作附近，而不是严格追踪参考动作的每一个细节。
                 if self.cfg.asset.zero_out_far:
                     close_distance = self.cfg.asset.close_distance    
+                    #计算机器人根部位置与参考动作根部位置之间的距离
                     distance = torch.norm(root_pos - ref_body_pos_extend[..., 0, :], dim=-1)
                     zeros_subset = distance > close_distance
                     self.prioritize_closing = zeros_subset
                     if self.cfg.asset.zero_out_far_change_obs:
+                        #如果机器人与参考动作之间的距离超过了close_distance，则将参考动作中rigid body的位置设置为机器人的当前位置，
+                        # 并将参考动作的速度设置为机器人的基座速度，从而让机器人更容易接近参考动作。
+                        #这样机器人会优先考虑将自己移动到参考动作附近，而不是严格追踪参考动作的每一个细节。
                         ref_rb_pos_subset[zeros_subset, 1:] = body_pos_subset[zeros_subset, 1:]
                         ref_body_vel_subset[zeros_subset, :] = base_vel
                         self.point_goal= distance
                         far_distance = self.cfg.asset.far_distance  # does not seem to need this in particular...
+                        
+                        #如果机器人与参考动作之间的距离超过了far_distance，则直接让机器人走向参考动作的方向，而不考虑具体的rigid body位置，从而让机器人更容易接近参考动作。
                         vector_zero_subset = distance > far_distance  # > 5 meters, it become just a direction
                         ref_rb_pos_subset[vector_zero_subset, 0] = ((ref_rb_pos_subset[vector_zero_subset, 0] - body_pos_subset[vector_zero_subset, 0]) / distance[vector_zero_subset, None] * far_distance) + body_pos_subset[vector_zero_subset, 0]
                         
@@ -2079,6 +2141,8 @@ class LeggedRobot(BaseTask):
             torques = torques + (torch.rand_like(torques)*2.-1.) * self.cfg.domain_rand.rfi_lim * self._rfi_lim_scale * self.torque_limits
         return torch.clip(torques, -self.torque_limits, self.torque_limits)
 
+    #新episode开始时，机器人的dof和root状态需要被重置，重置的方式是随机选择一个参考动作序列，并将机器人状态设置为该动作序列在当前时间步的状态
+    #直接重置到参考动作序列的初始状态可能会导致机器人在地形上穿透，因此需要在参考动作序列的基础上添加一定的随机偏移量
     def _reset_dofs(self, env_ids):
         """ Resets DOF position and velocities of selected environmments
         Positions are randomly selected within 0.5:1.5 x default positions.
@@ -2096,10 +2160,12 @@ class LeggedRobot(BaseTask):
             # motion_res = self._get_state_from_motionlib_cache(self.motion_ids, motion_times, offset= offset)
             motion_res = self._get_state_from_motionlib_cache_trimesh(self.motion_ids, motion_times, offset= offset)
             
+            #关心的状态是dof_pos和dof_vel，其他状态不需要关心
             self.dof_pos[env_ids] = motion_res['dof_pos'][env_ids]
             self.dof_vel[env_ids] = motion_res['dof_vel'][env_ids]
             
         else:
+            #如果是普通的reset，dof_pos在默认位置附近随机采样，dof_vel置为0
             self.dof_pos[env_ids] = self.default_dof_pos + torch_rand_float(-0.5, 0.5, (len(env_ids), self.num_dof), device=self.device)
             self.dof_vel[env_ids] = 0.
 
@@ -2110,6 +2176,7 @@ class LeggedRobot(BaseTask):
             env_ids_int32 *= (self.cfg.motion.num_markers+1)
                 
         # print("before reset dof"); import pdb; pdb.set_trace()
+        #把dof_pos和dof_vel的状态写入到sim中，注意这里是直接写入到sim中，而不是通过step函数来更新sim
         self.gym.set_dof_state_tensor_indexed(self.sim,
                                               gymtorch.unwrap_tensor(self.dof_state),
                                               gymtorch.unwrap_tensor(env_ids_int32), len(env_ids_int32))
@@ -2117,7 +2184,7 @@ class LeggedRobot(BaseTask):
         
         # print("after reset dof"); import pdb; pdb.set_trace()
     
-    def _reset_root_states(self, env_ids):
+    def _reset_root_states(self, env_ids):#负责把机器人身体在参考动作序列的状态写入到sim中，主要是root_pos, root_rot, root_vel, root_ang_vel
         """ Resets ROOT states position and velocities of selected environmments
             Sets base position based on the curriculum
             Selects randomized base velocities within -0.5:0.5 [m/s, rad/s]
@@ -2730,7 +2797,10 @@ class LeggedRobot(BaseTask):
             assert len(noise_vec) == 9 + 3 * self.num_actions
         return noise_vec
 
+    #每次新的episode开始时，随机化环境参数
+    #主要随机PD增益和力矩输出能力限制和reference的xyz偏移
     def _episodic_domain_randomization(self, env_ids):
+        #在每个episode开始时，随机化环境参数.
         """ Update scale of Kp, Kd, rfi lim"""
         if len(env_ids) == 0:
             return
@@ -2746,7 +2816,7 @@ class LeggedRobot(BaseTask):
                 kd_scale_offset_from_1 = self._kd_scale[env_ids] - 1
                 self._kd_scale[env_ids] -= kd_scale_offset_from_1 *  (1 - self.teleop_levels[env_ids].unsqueeze(-1)/10.)
                 
-
+        #随机化力矩输出能力限制
         if self.cfg.domain_rand.randomize_rfi_lim:
             self._rfi_lim_scale[env_ids] = torch_rand_float(self.cfg.domain_rand.rfi_lim_range[0], self.cfg.domain_rand.rfi_lim_range[1], (len(env_ids), self.num_actions), device=self.device)
         
@@ -2917,14 +2987,16 @@ class LeggedRobot(BaseTask):
             Looks for self._reward_<REWARD_NAME>, where <REWARD_NAME> are names of all non zero reward scales in the cfg.
         """
         # remove zero scales + multiply non-zero ones by dt
-        
+        #先复制一份key列表，避免在遍历时修改字典
         for key in list(self.reward_scales.keys()):
             scale = self.reward_scales[key]
+            #删除零奖励项
             if scale==0:
                 self.reward_scales.pop(key) 
+            #所有非零奖励项乘以dt
             else:
                 self.reward_scales[key] *= self.dt
-        # prepare list of functions
+        # 自动找到所有非零奖励项的函数，并存储在self.reward_functions中
         self.reward_functions = []
         self.reward_names = []
         for name, scale in self.reward_scales.items():
@@ -2934,7 +3006,7 @@ class LeggedRobot(BaseTask):
             name = '_reward_' + name
             self.reward_functions.append(getattr(self, name))
 
-        # reward episode sums
+        # 统计每个奖励项的总和，存储在self.episode_sums中
         self.episode_sums = {name: torch.zeros(self.num_envs, dtype=torch.float, device=self.device, requires_grad=False)
                              for name in self.reward_scales.keys()}
 
@@ -3144,25 +3216,45 @@ class LeggedRobot(BaseTask):
         env_ids = torch.arange(self.num_envs).to(self.device)
         self.reset_idx(env_ids)
 
-        
+    
+    #先看这个env用的是哪条动作
+    #    ↓
+    #    查这条动作总长度
+    #    ↓
+    #训练时随机选一个开始时间
+    #    ↓
+    #    测试时从0秒开始
+    #    ↓
+    #根据“开始时间 + episode已经跑了多久”
+    #得到当前reference时间
+    #    ↓
+    #    去动作库读取这个时间点的参考状态
+    #    ↓
+    #    保存reference初始root状态
+    
     def _resample_motion_times(self, env_ids):
         if len(env_ids) == 0:
             return
         # self.motion_ids[env_ids] = self._motion_lib.sample_motions(len(env_ids))
         # self.motion_ids[env_ids] = torch.randint(0, self._motion_lib._num_unique_motions, (len(env_ids),), device=self.device)
         # print(self.motion_ids[:10])
+        #当前env对应的整条motion的长度，后续用于计算当前motion的时间
         self.motion_len[env_ids] = self._motion_lib.get_motion_length(self.motion_ids[env_ids])
         # self.env_origins_init_3Doffset[env_ids, :2] = torch_rand_float(-1., 1., (len(env_ids), 2), device=self.device) # xy position within 1m of the center
+        #不同的模式下，motion的开始时间不同，测试模式下从0开始，训练模式下随机采样
         if self.cfg.env.test:
             self.motion_start_times[env_ids] = 0
         else:
             self.motion_start_times[env_ids] = self._motion_lib.sample_time(self.motion_ids[env_ids])
         # self.motion_start_times[env_ids] = self._motion_lib.sample_time(self.motion_ids[env_ids])
+        #加上一个3D偏移量，后续用于获取当前env对应的motion的状态
         offset=(self.env_origins + self.env_origins_init_3Doffset)
+        #当前参考动作时间=起始时间+当前episode已经运行的时间
         motion_times = (self.episode_length_buf ) * self.dt + self.motion_start_times # next frames so +1
         # motion_res = self._get_state_from_motionlib_cache(self.motion_ids, motion_times, offset= offset)
+        #拿到当前env对应的motion的状态，包括root_pos, root_rot, root_vel, root_ang_vel等
         motion_res = self._get_state_from_motionlib_cache_trimesh(self.motion_ids, motion_times, offset= offset)
-        
+        #接着将当前env对应的motion的状态赋值给ref_base_pos_init, ref_base_rot_init, ref_base_vel_init, ref_base_ang_vel_init
         self.ref_base_pos_init[env_ids] = motion_res["root_pos"][env_ids]
         self.ref_base_rot_init[env_ids] = motion_res["root_rot"][env_ids]
         self.ref_base_vel_init[env_ids] = motion_res["root_vel"][env_ids]
@@ -3382,7 +3474,7 @@ class LeggedRobot(BaseTask):
     def _reward_orientation(self):
         # Penalize non flat base orientation
         return torch.sum(torch.square(self.projected_gravity[:, :2]), dim=1)
-    
+    #脚掌尽量保持平，不要用脚尖、脚跟或脚侧面斜着落地。
     def _reward_feet_ori(self):
         left_quat = self._rigid_body_rot[:, self.feet_indices[0]]
         left_gravity = quat_rotate_inverse(left_quat, self.gravity_vec)
@@ -3403,14 +3495,15 @@ class LeggedRobot(BaseTask):
         dif = torch.min(dif, dim=1).values # [num_env], # select the foot closer to target 
         return torch.clip(dif - 0.02, min=0.) # target - 0.02 ~ target + 0.02 is acceptable 
 
+    #控制机器人不要输出过大的torque，避免损坏电机
     def _reward_torques(self):
         # Penalize torques
         return torch.sum(torch.square(self.torques), dim=1)
-
+    #控制机器人不要输出过快的关节速度，避免损坏电机    
     def _reward_dof_vel(self):
         # Penalize dof velocities
         return torch.sum(torch.square(self.dof_vel), dim=1)
-    
+    #惩罚速度变化过快，避免损坏电机
     def _reward_dof_acc(self):
         # Penalize dof accelerations
         return torch.sum(torch.square((self.last_dof_vel - self.dof_vel) / self.dt), dim=1)
@@ -3419,10 +3512,12 @@ class LeggedRobot(BaseTask):
         # Penalize changes in actions
         return torch.sum(torch.square(self.last_actions - self.actions), dim=1)
     
+    #专门惩罚下半身关节动作变化过快，避免损坏电机，此处的平方是为了让惩罚更大，避免机器人在下半身关节动作变化过快
     def _reward_lower_action_rate(self):
         # Penalize changes in actions
         return torch.sum(torch.square(self.last_actions[:, :11] - self.actions[:, :11]), dim=1)
     
+    #专门惩罚上半身关节动作变化过快，避免损坏电机，相对于下肢，上肢的惩罚会更小
     def _reward_upper_action_rate(self):
         # Penalize changes in actions
         return torch.sum(torch.square(self.last_actions[:, 11:] - self.actions[:, 11:]), dim=1)
@@ -3436,6 +3531,7 @@ class LeggedRobot(BaseTask):
         # Terminal reward / penalty
         return self.reset_buf * ~self.time_out_buf
     
+    #如果在训练过程中，机器人关节位置接近关节限制，就会受到惩罚，避免机器人在训练过程中损坏电机
     def _reward_dof_pos_limits(self):
         # Penalize dof positions too close to the limit
         out_of_limits = -(self.dof_pos - self.dof_pos_limits[:, 0]).clip(max=0.) # lower limit
@@ -3507,8 +3603,10 @@ class LeggedRobot(BaseTask):
         return r_dof_pos
     
     def _reward_teleop_selected_joint_position(self):
+        #获得机器人当前的关节位置 
         dof_pos = self.dof_pos
         
+        #获得当前env对应的motion的状态，包括root_pos, root_rot, root_vel, root_ang_vel等
         offset = self.env_origins + self.env_origins_init_3Doffset
         motion_times = (self.episode_length_buf ) * self.dt + self.motion_start_times # next frames so +1
         # motion_res = self._get_state_from_motionlib_cache(self.motion_ids, motion_times, offset=offset)
@@ -3517,10 +3615,13 @@ class LeggedRobot(BaseTask):
         
         diff_dof_pos = ref_dof_pos - dof_pos
         # scale the diff by self.cfg.rewards.teleop_joint_pos_selection
+        #在这一步我们可以指定一些中间关节的权重，来让机器人更关注这些关节的动作，而不是所有关节都一样关注
         for joint_name, scale in self.cfg.rewards.teleop_joint_pos_selection.items():
+            #找到当前关节在dof_names中的索引，并确定该关节是否存在于机器人中
             joint_index = self.dof_names.index(joint_name)
             assert joint_index >= 0, f"Joint {joint_name} not found in the robot"
-            
+            #注意，没有重新计算diff_dof_pos，而是直接在原来的diff_dof_pos上乘以scale的平方根，
+            # 这样可以让某些关节的误差对最终的奖励影响更大或更小
             diff_dof_pos[:, joint_index] *= scale **.5
         diff_dof_pos_dist = torch.mean(torch.square(diff_dof_pos), dim=1)
         r_dof_pos = torch.exp(-diff_dof_pos_dist / self.cfg.rewards.teleop_joint_pos_sigma)
@@ -3555,7 +3656,7 @@ class LeggedRobot(BaseTask):
         diff_dof_vel_dist = torch.mean(torch.square(diff_dof_vel), dim=1)
         r_dof_vel = torch.exp(-diff_dof_vel_dist / self.cfg.rewards.teleop_joint_vel_sigma)
         return r_dof_vel
-        
+    #跟踪参考动作库中指定关节的速度，计算奖励
     def _reward_teleop_selected_joint_vel(self):
         dof_vel = self.dof_vel
         
@@ -3632,32 +3733,35 @@ class LeggedRobot(BaseTask):
         
         return r_body_pos
     
-
+    #比较身体各个关键点在三维空间中的位置与参考动作库中对应关键点的位置的差异，计算奖励
     def _reward_teleop_body_position_extend(self):
         body_pos = self._rigid_body_pos
         body_rot = self._rigid_body_rot
-        
+        #获取当前环境中机器人的位置和旋转信息，并将其与参考动作库中的位置进行比较，以计算奖励。
         offset = self.env_origins + self.env_origins_init_3Doffset
         motion_times = (self.episode_length_buf ) * self.dt + self.motion_start_times # next frames so +1
         # motion_res = self._get_state_from_motionlib_cache(self.motion_ids, motion_times, offset=offset)
         motion_res = self._get_state_from_motionlib_cache_trimesh(self.motion_ids, motion_times, offset= offset)
         ref_body_pos_extend = motion_res['rg_pos_t']
-        
+        #对于上半身我们更加关注其相对位置，而不是绝对位置，因此我们将参考动作库中的上半身关键点位置与当前机器人上半身关键点位置进行对齐，以便更好地计算奖励。
         if self.cfg.asset.local_upper_reward:
             diff =  ref_body_pos_extend[:, [0]] - body_pos[:, [0]]
             ref_body_pos_extend[:, 11:] -= diff
-        
+        #构造一个扩展的身体位置张量，将当前身体位置和旋转信息与参考动作库中的位置进行比较，以计算奖励。
         extend_curr_pos = torch_utils.my_quat_rotate(body_rot[:, self.extend_body_parent_ids].reshape(-1, 4), self.extend_body_pos[:, ].reshape(-1, 3)).view(self.num_envs, -1, 3) + body_pos[:, self.extend_body_parent_ids]
         body_pos_extend = torch.cat([body_pos, extend_curr_pos], dim=1)
         
         diff_global_body_pos = ref_body_pos_extend - body_pos_extend
+        #将身体位置差异分为下半身和上半身两部分，分别计算奖励。
         diff_global_body_pos_lower = diff_global_body_pos[:, :11]
         diff_global_body_pos_upper = diff_global_body_pos[:, 11:]
+        
         diff_body_pos_dist_lower = (diff_global_body_pos_lower**2).mean(dim=-1).mean(dim=-1)
         diff_body_pos_dist_upper = (diff_global_body_pos_upper**2).mean(dim=-1).mean(dim=-1)
         
         diff_body_pos_dist_lower = diff_body_pos_dist_lower
         diff_body_pos_dist_upper = diff_body_pos_dist_upper
+        #根据下半身和上半身的身体位置差异计算奖励，使用指数函数将差异转换为奖励值，并根据配置文件中的权重进行加权。
         r_body_pos_lower = torch.exp(-diff_body_pos_dist_lower / self.cfg.rewards.teleop_body_pos_lowerbody_sigma)
         r_body_pos_upper = torch.exp(-diff_body_pos_dist_upper / self.cfg.rewards.teleop_body_pos_upperbody_sigma)
         
@@ -3780,7 +3884,7 @@ class LeggedRobot(BaseTask):
         
         return r_body_pos_vr_3keypoints
     
-
+    #直接对整个扩展 body 的三维位置误差做一个统一的全身 reward。
     def _reward_teleop_body_position_extend_small_sigma(self):
         body_pos = self._rigid_body_pos
         body_rot = self._rigid_body_rot
@@ -3859,7 +3963,7 @@ class LeggedRobot(BaseTask):
         diff_global_body_angle_dist = (diff_global_body_angle[:, track_rot_body_indices]**2).mean(dim=-1)
         r_body_rot = torch.exp(-diff_global_body_angle_dist / self.cfg.rewards.teleop_body_rot_sigma)
         return r_body_rot
-    
+    #跟踪参考动作库中身体各个关键点的速度，计算奖励
     def _reward_teleop_body_vel(self):
         body_vel = self._rigid_body_vel
 
@@ -3922,7 +4026,7 @@ class LeggedRobot(BaseTask):
         r_vel = torch.exp(-diff_global_vel_dist / self.cfg.rewards.teleop_body_vel_sigma)
         return r_vel
         
-
+    #跟踪参考动作库中身体各个关键点的角速度，计算奖励
     def _reward_teleop_body_ang_vel(self):
         body_ang_vel = self._rigid_body_ang_vel
 
@@ -4009,7 +4113,7 @@ class LeggedRobot(BaseTask):
     #     rew_airTime *= torch.norm(self.commands[:, :2], dim=1) > 0.1 #no reward for zero command
     #     self.feet_air_time *= ~contact_filt
     #     return rew_airTime
-    
+    #
     def _reward_feet_air_time_teleop(self):
         # Reward long steps
         # Need to filter the contacts because the contact reporting of PhysX is unreliable on meshes
@@ -4030,15 +4134,17 @@ class LeggedRobot(BaseTask):
         rew_airTime *= torch.norm(ref_body_vel[:, 0, :2], dim=1) > 0.1 #no reward for low ref motion velocity (root xy velocity)
         self.feet_air_time *= ~contact_filt
         return rew_airTime
-    
+    #只有当足端接触力大于1时，才计算足端滑动惩罚。
     def _reward_slippage(self):
+        #检查self._rigid_body_vel的shape是否为20列，确保有20个刚体的速度数据。
         assert self._rigid_body_vel.shape[1] == 20
         foot_vel = self._rigid_body_vel[:, self.feet_indices]
         return torch.sum(torch.norm(foot_vel, dim=-1) * (torch.norm(self.contact_forces[:, self.feet_indices, :], dim=-1) > 1.), dim=1)
     
     def _reward_alive(self):
         return 1.0 - 1.0 * (self.reset_buf * ~self.time_out_buf) # 1 - termination
-    
+    #判断当水平接触力大于垂直接触力的5倍时，认为机器人摔倒了，给予惩罚。
+    #self.contact_forces[:, self.feet_indices, :2]所有机器人、所有脚的 XY 水平接触力。
     def _reward_stumble(self):
         # Penalize feet hitting vertical surfaces
         return torch.any(torch.norm(self.contact_forces[:, self.feet_indices, :2], dim=2) >\
@@ -4053,6 +4159,7 @@ class LeggedRobot(BaseTask):
         is_moving = self.dof_vel.norm(dim=1) > 0.2
         return (2.* is_moving -1) * (2.*should_move - 1.)
 
+    #抑制足端接触力过大
     def _reward_feet_contact_forces(self):
         # penalize high contact forces
         return torch.sum((torch.norm(self.contact_forces[:, self.feet_indices, :], dim=-1) -  self.cfg.rewards.max_contact_force).clip(min=0.), dim=1)
@@ -4213,21 +4320,26 @@ def compute_imitation_observations_teleop_max(root_pos, root_rot, body_pos,   re
     obs = []
     B, J, _ = body_pos.shape
 
+    #提取机器人的朝向旋转四元数和其逆四元数，用于将全局坐标系下的位置信息转换为局部坐标系下的位置信息。
     heading_inv_rot = torch_utils.calc_heading_quat_inv(root_rot)
     heading_rot = torch_utils.calc_heading_quat(root_rot)
+    
+    
     heading_inv_rot_expand = heading_inv_rot.unsqueeze(-2).repeat((1, body_pos.shape[1], 1)).repeat_interleave(time_steps, 0)
     heading_rot_expand = heading_rot.unsqueeze(-2).repeat((1, body_pos.shape[1], 1)).repeat_interleave(time_steps, 0)
     
-    ##### Body position and rotation differences
+    #当前点到参考点的全局位置差异，计算每个时间步和每个关节的位置信息。
     diff_global_body_pos = ref_body_pos.view(B, time_steps, J, 3) - body_pos.view(B, 1, J, 3)
+    #转到机器人自己的局部坐标系下，使用逆朝向旋转四元数将全局位置差异旋转到局部坐标系下。
     diff_local_body_pos_flat = torch_utils.my_quat_rotate(heading_inv_rot_expand.view(-1, 4), diff_global_body_pos.view(-1, 3)) # 
 
-    ##### body pos + Dof_pos This part will have proper futuers.
+    #####参考点和当前点的全局位置差异，计算每个时间步和每个关节的位置信息。
     local_ref_body_pos = ref_body_pos.view(B, time_steps, J, 3) - root_pos.view(B, 1, 1, 3)  # preserves the body position
     local_ref_body_pos = torch_utils.my_quat_rotate(heading_inv_rot_expand.view(-1, 4), local_ref_body_pos.view(-1, 3))
-    
+    #获得参考点的局部速度信息，将全局速度旋转到局部坐标系下。
     local_ref_body_vel = torch_utils.my_quat_rotate(heading_inv_rot_expand.view(-1, 4), ref_body_vel.view(-1, 3))
 
+    #根据是否提供了参考的偏移量，调整局部位置差异和参考点的局部位置。
     if ref_episodic_offset is not None:
         # import ipdb; ipdb.set_trace()
         diff_global_body_pos_offset= ref_episodic_offset.unsqueeze(1).unsqueeze(2).expand(-1, 1, J, -1)
@@ -4454,4 +4566,3 @@ def compute_imitation_observations_max_full(root_pos, root_rot, body_pos, body_r
 
     obs = torch.cat(obs, dim=-1).view(B, -1)
     return obs
-

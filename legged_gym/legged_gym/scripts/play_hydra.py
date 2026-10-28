@@ -15,6 +15,7 @@ from omegaconf import DictConfig, OmegaConf
 from easydict import EasyDict
 from legged_gym.utils.helpers import class_to_dict
 
+#判断是否安装了rospy
 NOROSPY = False
 try:
     import rospy
@@ -22,6 +23,7 @@ except:
     NOROSPY = True
 # from std_msgs.msg import String, Header, Float64MultiArray
 
+#遥控指令
 command_state = {
     'vel_forward': 0.0,
     'vel_side': 0.0,
@@ -55,6 +57,7 @@ def play(cfg_hydra: DictConfig) -> None:
     # env_cfg, train_cfg = task_registry.get_cfgs(name=cfg_hydra.task)
     # import ipdb; ipdb.set_trace()
     
+    #配置环境和训练参数
     env_cfg, train_cfg = cfg_hydra, cfg_hydra.train
     
 
@@ -107,10 +110,11 @@ def play(cfg_hydra: DictConfig) -> None:
 
 
     env_cfg.env.test = True
-
+    #实时遥控VR关键点
     if env_cfg.motion.realtime_vr_keypoints:
         env_cfg.asset.terminate_by_1time_motion = False
         env_cfg.asset.terminate_by_ref_motion_distance = False
+        #创建ROS节点并订阅avp_pose话题
         rospy.init_node("avppose_subscriber")
         from avp_pose_subscriber import AVPPoseInfo
         avpposeinfo = AVPPoseInfo()
@@ -123,18 +127,18 @@ def play(cfg_hydra: DictConfig) -> None:
         from legged_gym.utils import key_response_fn
 
     # prepare environment
-    
+    #创建环境
     env, _ = task_registry.make_env_hydra(name=cfg_hydra.task, hydra_cfg=cfg_hydra, env_cfg=env_cfg)
-
+    #用于记录状态和奖励的日志记录器
     logger = Logger(env.dt)
     robot_index = 0 # which robot is used for logging
     joint_index = 4 # which joint is used for logging
     stop_state_log = 200 # number of steps before plotting states
     stop_rew_log = env.max_episode_length + 1 # number of steps before print average episode rewards
 
-
+    #获取初始观测值，用于后续的动作计算 RL的输入
     obs = env.get_observations()
-    
+    #实时关键点初始化
     if env_cfg.motion.realtime_vr_keypoints:
         init_root_pos = env._rigid_body_pos[..., 0, :].clone()
         init_avp_pos = avpposeinfo.avp_pose.copy()
@@ -142,20 +146,23 @@ def play(cfg_hydra: DictConfig) -> None:
     # import ipdb; ipdb.set_trace()
     # obs[:, 9:12] = torch.Tensor([0.5, 0, 0])
     # load policy
+    #加载训练好的策略
     train_cfg.runner.resume = True
     
-    
+    #加载策略并创建PPO运行器
     ppo_runner, train_cfg = task_registry.make_alg_runner(env=env, name=cfg_hydra.task, args=cfg_hydra, train_cfg=train_cfg)
-    
+    #获取策略的推理模式，即actor_critic模型
     policy = ppo_runner.get_inference_policy(device=env.device)
     exported_policy_name = str(task_registry.loaded_policy_path.split('/')[-2]) + str(task_registry.loaded_policy_path.split('/')[-1])
     print('Loaded policy from: ', task_registry.loaded_policy_path)
 
     # export policy as a jit module (used to run it from C++)
+    #导出策略为jit模块（用于从C++运行）
     if EXPORT_POLICY:
         path = os.path.join(LEGGED_GYM_ROOT_DIR, 'logs', train_cfg.runner.experiment_name, 'exported', 'policies')
         export_policy_as_jit(ppo_runner.alg.actor_critic, path, exported_policy_name)
         print('Exported policy as jit script to: ', os.path.join(path, exported_policy_name))
+    #导出策略为onnx模块（用于从C++运行）
     if EXPORT_ONNX:
         exported_onnx_name = exported_policy_name.replace('.pt', '.onnx')
         path = os.path.join(LEGGED_GYM_ROOT_DIR, 'logs', train_cfg.runner.experiment_name, 'exported', 'policies')
@@ -178,17 +185,19 @@ def play(cfg_hydra: DictConfig) -> None:
         listener.start()
 
     i = 0
-    
+    #主循环
     while (not NOROSPY and not rospy.is_shutdown()) or (NOROSPY):
         # for i in range(1000*int(env.max_episode_length)):
 
         # obs[:, -19:] = 0 # will destroy the performance
-        
+        #得到动作
         actions = policy(obs.detach())
         
         # print(torch.sum(torch.square(env.projected_gravity[:, :2]), dim=1))
+        #环境步进，得到新的观测值、奖励、是否终止和信息
         obs, _, rews, dones, infos = env.step(actions.detach())
 
+        #实时关键点更新
         if env_cfg.motion.realtime_vr_keypoints:
             avpposeinfo.check()
             keypoints_pos = avpposeinfo.avp_pose.copy()

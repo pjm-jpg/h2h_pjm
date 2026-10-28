@@ -276,6 +276,7 @@ class H1TeleopCfg( LeggedRobotCfg ):
 
     class rewards( LeggedRobotCfg.rewards ):
         class scales:
+            #正则与约束奖励，他们决定了机器人在teleop任务中如何保持稳定和安全
             torques = -9e-5*1.25
             torque_limits = -2e-1*1.25
             dof_acc = -8.4e-6*1.25 #-8.4e-6   -4.2e-7 #-3.5e-8
@@ -294,6 +295,7 @@ class H1TeleopCfg( LeggedRobotCfg ):
             teleop_selected_joint_position = 32 # 5.0
             teleop_selected_joint_vel = 16 # 5.
             
+            #任务奖励，他们决定了机器人在teleop任务中如何跟踪参考动作和状态
             teleop_body_position = 0.0 # 6 keypoint
             teleop_body_position_extend = 40.0 # 8 keypoint
             teleop_body_position_extend_small_sigma = 0.0 # 8 keypoint

@@ -50,7 +50,8 @@ class RolloutStorage:
         
         def clear(self):
             self.__init__()
-
+#Transition 是“当前一步的临时盒子”，
+# Storage 是“装 24 步 × 4096 个环境数据的大仓库”，装满以后统一拿去做 PPO 更新。
     def __init__(self, num_envs, num_transitions_per_env, obs_shape, privileged_obs_shape, actions_shape, kin_dict_info = None, device='cpu'):
 
         self.device = device
@@ -129,6 +130,8 @@ class RolloutStorage:
         self.step = 0
 
     def compute_returns(self, last_values, gamma, lam):
+        # GAE 从 rollout 尾部反向递推。done 会令 next_is_not_terminal=0，
+        # 从而切断不同 episode 之间的 value 和 advantage 传播。
         advantage = 0
         for step in reversed(range(self.num_transitions_per_env)):
             if step == self.num_transitions_per_env - 1:
@@ -136,12 +139,15 @@ class RolloutStorage:
             else:
                 next_values = self.values[step + 1]
             next_is_not_terminal = 1.0 - self.dones[step].float()
+            # TD 残差：delta_t = r_t + gamma*(1-done_t)*V_{t+1} - V_t
             delta = self.rewards[step] + next_is_not_terminal * gamma * next_values - self.values[step]
+            # GAE：A_t = delta_t + gamma*lambda*(1-done_t)*A_{t+1}
             advantage = delta + next_is_not_terminal * gamma * lam * advantage
             self.returns[step] = advantage + self.values[step]
 
-        # Compute and normalize the advantages
+        # 由 return 和 value 得到 advantage，并对整个 rollout 做标准化。
         self.advantages = self.returns - self.values
+        # 全 rollout 标准化 advantage，改善 PPO minibatch 更新的数值稳定性。
         self.advantages = (self.advantages - self.advantages.mean()) / (self.advantages.std() + 1e-8)
 
     def get_statistics(self):

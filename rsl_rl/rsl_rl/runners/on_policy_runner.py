@@ -107,17 +107,20 @@ class OnPolicyRunner:
         _, _ = self.env.reset()
     
     def learn(self, num_learning_iterations, init_at_random_ep_len=False):
-        # initialize writer
+        # 初始化 TensorBoard 日志记录器。
         if self.log_dir is not None and self.writer is None:
             self.writer = SummaryWriter(log_dir=self.log_dir, flush_secs=10)
         if init_at_random_ep_len:
             self.env.episode_length_buf = torch.randint_like(self.env.episode_length_buf, high=int(self.env.max_episode_length))
         obs = self.env.get_observations()
         privileged_obs = self.env.get_privileged_observations()
+        # actor 只使用可部署的普通 obs；训练期 critic 可使用 privileged obs。
+        # 若环境没有 privileged obs，则 actor 和 critic 共用同一份 observation。
         critic_obs = privileged_obs if privileged_obs is not None else obs
         obs, critic_obs = obs.to(self.device), critic_obs.to(self.device)
-        self.alg.actor_critic.train() # switch to train mode (for dropout for example)
+        self.alg.actor_critic.train() # 切换到训练模式，例如启用 dropout。
 
+        # 初始化一些用于记录训练统计量的缓冲区和变量。
         ep_infos = []
         rewbuffer = deque(maxlen=100)
         costbuffer = deque(maxlen=100)
@@ -127,12 +130,18 @@ class OnPolicyRunner:
         cur_episode_length = torch.zeros(self.env.num_envs, dtype=torch.float, device=self.device)
 
         tot_iter = self.current_learning_iteration + num_learning_iterations
+        
         for it in range(self.current_learning_iteration, tot_iter):
             start = time.time()
-            # Rollout
+            # 采集 rollout：策略与并行环境连续交互 num_steps_per_env 个控制步。
             with torch.inference_mode():
                 for i in range(self.num_steps_per_env):
+                    # 用当前 obs_t 采样 action_t；PPO.act() 同时缓存 obs_t、value_t、
+                    # action_t 及其 log_prob，供后续构造 transition 和 PPO ratio。
                     actions = self.alg.act(obs, critic_obs)
+                    # env.step 推进一个 control step（内部包含 decimation 个 physics step），
+                    # 返回 reward_t、done_t 和 obs_{t+1}。done 环境若自动 reset，返回的
+                    # obs_{t+1} 已是新 episode 的初始 observation。
                     obs, privileged_obs, rewards, dones, infos = self.env.step(actions.detach())
                     
                     critic_obs = privileged_obs if privileged_obs is not None else obs
@@ -142,10 +151,12 @@ class OnPolicyRunner:
                     if self.alg_cfg.get("save_z_noise", False):
                         infos['kin_dict']['z_noise'] = self.alg.actor_critic.z_noise.clone()
                         
+                    # 将环境侧结果补入刚才缓存的 transition；这里还会处理 timeout
+                    # bootstrap、写入 rollout storage，并按 dones 清 recurrent hidden state。
                     self.alg.process_env_step(rewards, dones, infos)
                     
                     if self.log_dir is not None:
-                        # Book keeping
+                        # 记录 episode 奖励、代价和长度等训练统计量。
                         if 'episode' in infos:
                             ep_infos.append(infos['episode'])
                         cur_reward_sum += rewards
@@ -162,7 +173,7 @@ class OnPolicyRunner:
                 stop = time.time()
                 collection_time = stop - start
 
-                # Learning step
+                # 使用刚采集的 rollout 计算回报并更新策略网络。
                 start = stop
                 self.alg.compute_returns(critic_obs)
             
@@ -170,23 +181,25 @@ class OnPolicyRunner:
                 with torch.inference_mode():
                     eval_info = self.eval()
 
+            #主要是为了记录一些训练过程中的统计信息，方便后续分析和调试。
             teleop_body_pos_upperbody_sigma = self.env.cfg.rewards.teleop_body_pos_upperbody_sigma
             penalty_scale = self.env.cfg.rewards.penalty_scale
             average_episode_length_for_reward_curriculum = self.env.average_episode_length
             born_distance = self.env.cfg.domain_rand.born_distance
             born_heading = self.env.cfg.domain_rand.born_heading_degree
 
-            
+            #真正的策略更新步骤，调用 PPO 算法的 update 方法，执行多轮梯度下降优化。
             mean_value_loss, mean_surrogate_loss, mean_action_smoothness_loss, mean_kin_loss = self.alg.update(epoch = it, dagger_anneal=self.dagger_anneal, dagger_only=self.dagger_only)
+            #记录训练时间和日志信息。
             stop = time.time()
             learn_time = stop - start
             if self.log_dir is not None:
                 self.log(locals())
-
+            #定期保存模型参数到指定路径，便于后续恢复训练或评估。
             if it % self.save_interval == 0:
                 self.save(os.path.join(self.log_dir, 'model_{}.pt'.format(it)))
             ep_infos.clear()
-        
+        #更新当前学习迭代次数，并在训练结束后保存最终模型参数。
         self.current_learning_iteration += num_learning_iterations
         self.save(os.path.join(self.log_dir, 'model_{}.pt'.format(self.current_learning_iteration)))
 
